@@ -169,6 +169,12 @@ public:
     // callback is:
     // assert(inputs[0]->size_bytes() == outputs[0]->size_bytes());
     // memcpy(outputs[0]->base(), inputs[0]->base(), outputs[0]->size_bytes());
+    //
+    // When `input_min_rank(0) = r_in` and `output_min_rank(0) = r_out` are also set (with equal batch rank
+    // `inputs[0]->rank - r_in == outputs[0]->rank - r_out`), the contiguous `memcpy` applies per aligned batch
+    // coordinate in `outputs[0]`'s dimensions `[r_out, rank)`: the leading `r_in` input dimensions and leading `r_out`
+    // output dimensions are contiguous, unfolded slices of equal byte size, and trailing unfolded batch dimensions are
+    // copied at matching coordinates (allowing `inputs[0]` to have larger batch extents or strides than `outputs[0]`).
     std::string name;
   };
 

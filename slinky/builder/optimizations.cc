@@ -199,6 +199,23 @@ std::vector<expr> buffer_mins(var buf, std::size_t rank) {
   return result;
 }
 
+// Returns the contiguous byte size of the first `dims` dimensions of `buf`, and appends checks that
+// each non-trivial inner dimension is contiguous.
+expr inner_contiguous_size_bytes(var buf, int dims, std::vector<stmt>& checks) {
+  expr size = buffer_elem_size(buf);
+  for (int d = 0; d < dims; ++d) {
+    expr extent = max(expr(0), buffer_extent(buf, d));
+    checks.push_back(check::make(size == 0 || extent <= 1 || buffer_stride(buf, d) == size));
+    size *= extent;
+  }
+  return size;
+}
+
+bool has_explicit_min_ranks(const call_stmt::attributes& attrs) {
+  return attrs.input_min_rank(0) != std::numeric_limits<int>::max() ||
+         attrs.output_min_rank(0) != std::numeric_limits<int>::max();
+}
+
 // Remove the copy statement that was aliased.
 class copy_remover : public stmt_mutator {
   const base_stmt_node* copy;
@@ -217,9 +234,17 @@ public:
 
   void visit(const call_stmt* op) override {
     if (op == copy && op->attrs->name == "memcpy" && op->inputs.size() == 1 && op->outputs.size() == 1) {
-      expr input_size = buffer_size_bytes(op->inputs[0]);
-      expr output_size = buffer_size_bytes(op->outputs[0]);
-      set_result(check::make(input_size == output_size));
+      if (has_explicit_min_ranks(*op->attrs)) {
+        std::vector<stmt> checks;
+        expr input_size = inner_contiguous_size_bytes(op->inputs[0], op->attrs->input_min_rank(0), checks);
+        expr output_size = inner_contiguous_size_bytes(op->outputs[0], op->attrs->output_min_rank(0), checks);
+        checks.push_back(check::make(input_size == output_size));
+        set_result(block::make(std::move(checks)));
+      } else {
+        expr input_size = buffer_size_bytes(op->inputs[0]);
+        expr output_size = buffer_size_bytes(op->outputs[0]);
+        set_result(check::make(input_size == output_size));
+      }
     } else {
       set_result(op);
     }
@@ -261,6 +286,12 @@ class copy_aliaser : public stmt_mutator {
     bool assume_in_bounds = false;
 
     bool is_contiguous_copy = false;
+    bool has_explicit_min_ranks = false;
+    // When `is_contiguous_copy` is true, dimensions `< contiguous_dims` (and `< target_contiguous_dims`
+    // in `target`) form the reshaped inner contiguous block; remaining dimensions are 1:1 batch dims
+    // mapped via `permutation`.
+    int contiguous_dims = 0;
+    int target_contiguous_dims = 0;
 
     // If true, this alias is only valid for the original bounds of the
     // allocation.
@@ -286,6 +317,46 @@ class copy_aliaser : public stmt_mutator {
     // If we decided to alias this buffer, we might have grown the bounds. If so, we need to make a new allocation with
     // this symbol, but make a crop of it for the original bounds.
     std::vector<var> shared_alloc_syms;
+
+    struct dim_set {
+      std::bitset<64> bits;
+      bool overflow = false;
+
+      bool any() const { return overflow || bits.any(); }
+      bool test(int d) const { return d >= 0 && (d < 64 ? bits.test(d) : overflow); }
+      void set(int d) {
+        if (d < 0) return;
+        if (d < 64) {
+          bits.set(d);
+        } else {
+          overflow = true;
+        }
+      }
+      void set_prefix(int count) {
+        for (int d = 0; d < std::min(count, 64); ++d) bits.set(d);
+        if (count > 64) overflow = true;
+      }
+      void merge(const dim_set& other) {
+        bits |= other.bits;
+        overflow = overflow || other.overflow;
+      }
+      void merge_mapped(const dim_set& other, span<int> map, int limit) {
+        for (int d = 0; d < static_cast<int>(map.size()); ++d) {
+          if (other.test(d) && map[d] != transpose::new_dim && map[d] < limit) {
+            set(map[d]);
+          }
+        }
+        if (other.overflow) overflow = true;
+      }
+    };
+
+    // Dimensions pinned by an accepted contiguous-copy alias targeting this buffer (directly or
+    // transitively through another alias); sibling aliases must not grow these dimensions because
+    // doing so can invalidate inner contiguity/strides.
+    dim_set pinned_dims;
+    // Dimensions required to stay unfolded by an accepted batched contiguous-copy alias (directly
+    // or transitively), even if `simplify` stripped an explicit `dim::unfolded` to `expr()`.
+    dim_set unfolded_dims;
 
     buffer_info(std::vector<dim_expr> dims, expr elem_size, bool is_input = false, bool is_output = false)
         : dims(std::move(dims)), elem_size(std::move(elem_size)), is_input(is_input), is_output(is_output) {}
@@ -337,20 +408,60 @@ class copy_aliaser : public stmt_mutator {
     scoped_trace trace("alias_compatible");
     assert(alloc_info.dims.size() == alias.dims.size());
 
+    auto is_dim_unfolded = [](const buffer_info& info, std::size_t d) {
+      const expr& fold = d < info.dims.size() ? info.dims[d].fold_factor : expr();
+      if (info.is_input || info.is_output) {
+        return is_constant(fold, dim::unfolded);
+      }
+      return !fold.defined() || is_constant(fold, dim::unfolded);
+    };
+
+    if (alloc_info.pinned_dims.any() && !target_info.shared_alloc_syms.empty()) {
+      return false;
+    }
+
+    const std::size_t alloc_first_dim = alias.is_contiguous_copy ? alias.contiguous_dims : 0;
+    const std::size_t target_first_dim = alias.is_contiguous_copy ? alias.target_contiguous_dims : 0;
+
     if (alias.is_contiguous_copy) {
-      assert(alias.assume_in_bounds);
-      // Don't alias if the allocation was grown by another alias, a contiguous copy is likely incorrect.
-      if (!alloc_info.shared_alloc_syms.empty()) {
+      // Don't alias if either allocation was grown by another alias, a contiguous copy is likely incorrect.
+      if (!alloc_info.shared_alloc_syms.empty() || !target_info.shared_alloc_syms.empty()) {
         return false;
       }
-      return true;
+      if (alias.has_explicit_min_ranks) {
+        auto check_inner_layout = [&](const buffer_info& info, std::size_t count) {
+          const bool is_external = info.is_input || info.is_output;
+          for (std::size_t d = 0; d < count; ++d) {
+            const dim_expr& dim_d = info.dims[d];
+            if (dim_d.bounds.is_point()) continue;
+            if (!is_dim_unfolded(info, d)) return false;
+            // Require explicit inner strides on internal buffers so `make_buffer` carries concrete strides
+            // (and `copy_remover`'s `buffer_stride` check can fold away rather than referencing an elided decl).
+            if (!is_external && !dim_d.stride.defined()) return false;
+          }
+          return true;
+        };
+        if (!check_inner_layout(alloc_info, alloc_first_dim) || !check_inner_layout(target_info, target_first_dim)) {
+          return false;
+        }
+      } else if (alloc_info.unfolded_dims.any()) {
+        for (std::size_t d = 0; d < target_first_dim; ++d) {
+          if (!is_dim_unfolded(target_info, d)) return false;
+        }
+      }
+      if (alloc_first_dim == alloc_info.dims.size() && target_first_dim == target_info.dims.size()) {
+        assert(alias.assume_in_bounds);
+        return true;
+      }
     }
     if (alias.requires_original_bounds &&
         !alloc_info.shared_alloc_syms.empty()) {
       return false;
     }
-    const bool target_has_stride = any_stride_defined(target_info.dims);
-    const bool alloc_has_stride = any_stride_defined(alloc_info.dims);
+    const bool target_has_stride = any_stride_defined(
+        span<dim_expr>(target_info.dims.data() + target_first_dim, target_info.dims.size() - target_first_dim));
+    const bool alloc_has_stride = any_stride_defined(
+        span<dim_expr>(alloc_info.dims.data() + alloc_first_dim, alloc_info.dims.size() - alloc_first_dim));
 
     // Figure out what the actual alias dimension will be by substituting the target into it.
     std::vector<dim_expr> alloc_dims = alloc_info.dims;
@@ -374,7 +485,7 @@ class copy_aliaser : public stmt_mutator {
     bool assume_in_bounds = alias.assume_in_bounds && alloc_info.shared_alloc_syms.empty();
     if (!assume_in_bounds) {
       bool in_bounds = true;
-      for (std::size_t d = 0; d < alloc_dims.size(); ++d) {
+      for (std::size_t d = alloc_first_dim; d < alloc_dims.size(); ++d) {
         if (d < alias.permutation.size() && alias.permutation[d] == transpose::new_dim) {
           // This dimension is not a dimension of the target (e.g. a broadcast, or a dimension of extent 1), so it
           // can't be out of bounds of the target.
@@ -384,8 +495,10 @@ class copy_aliaser : public stmt_mutator {
         if (!prove_true(alloc_dims[d].bounds.min >= alias_dim.bounds.min) ||
             !prove_true(alloc_dims[d].bounds.max <= alias_dim.bounds.max)) {
           // We don't know if this target is big enough for this allocation.
-          if (target_info.is_input || target_info.is_output) {
-            // We can't reallocate this buffer.
+          const int target_d = d < alias.permutation.size() ? alias.permutation[d] : transpose::new_dim;
+          if (target_info.is_input || target_info.is_output || alias.is_contiguous_copy ||
+              target_info.pinned_dims.test(target_d) || alloc_info.pinned_dims.test(static_cast<int>(d))) {
+            // We can't reallocate this buffer (or grow a dim pinned by a contiguous copy).
             return false;
           }
           in_bounds = false;
@@ -398,12 +511,12 @@ class copy_aliaser : public stmt_mutator {
     // If we plan to propagate strides from the alloc to the target (alloc has strides, target doesn't),
     // the propagated strides must be valid for the target's (possibly different) extents.
     if (alias.assume_in_bounds && alloc_has_stride && !target_has_stride) {
-      if (std::all_of(alloc_dims.begin(), alloc_dims.end(), [&](const dim_expr& d) {
+      if (std::all_of(alloc_dims.begin() + alloc_first_dim, alloc_dims.end(), [&](const dim_expr& d) {
             return !d.stride.defined() || d.bounds.is_point() || prove_true(d.stride == alloc_info.elem_size);
           })) {
         // The only defined stride is elem_size, it can be propagated safely.
       } else {
-        for (std::size_t d = 0; d < alloc_dims.size(); ++d) {
+        for (std::size_t d = alloc_first_dim; d < alloc_dims.size(); ++d) {
           const int target_d = alias.permutation[d];
           if (target_d < 0 || target_d >= static_cast<int>(target_info.dims.size())) continue;
           if (alloc_dims[d].bounds.is_point() || target_info.dims[target_d].bounds.is_point()) continue;
@@ -417,7 +530,7 @@ class copy_aliaser : public stmt_mutator {
     // If the target doesn't have strides, we can propagate our strides there, but we need to make sure there are no
     // contradictions when we do so. This tracks what we want the strides to be.
     std::vector<expr> target_stride(target_info.dims.size());
-    for (std::size_t d = 0; d < alloc_dims.size(); ++d) {
+    for (std::size_t d = alloc_first_dim; d < alloc_dims.size(); ++d) {
       const dim_expr& alias_dim = alias_dims[d];
       if (!alias.assume_in_bounds) {
         // The alias might grow the target allocation, so we can't use the target's strides.
@@ -447,6 +560,20 @@ class copy_aliaser : public stmt_mutator {
         // There are strides on both the allocation and the target, they must be equal.
         if (!prove_true(alloc_dims[d].stride == alias_dim.stride)) {
           // This alias would violate a constraint on the stride of the buffer.
+          return false;
+        }
+      }
+
+      if (alias.is_contiguous_copy || alloc_info.unfolded_dims.test(static_cast<int>(d))) {
+        // Batched `memcpy` cannot simplify to `crop_buffer` (which skips shifting `base` on folded dims),
+        // so `buffer_at` plus an inherited `fold_factor` would double-offset folded batch coordinates,
+        // and a transitively aliased folded inner dim would be read linearly past folded storage.
+        const int target_d = d < alias.permutation.size() ? alias.permutation[d] : transpose::new_dim;
+        if (target_d != transpose::new_dim && target_d < static_cast<int>(target_info.dims.size()) &&
+            !is_dim_unfolded(target_info, target_d)) {
+          return false;
+        }
+        if (alloc_dims[d].fold_factor.defined() && !is_constant(alloc_dims[d].fold_factor, dim::unfolded)) {
           return false;
         }
       }
@@ -586,26 +713,47 @@ public:
               target_info->dims[target_d].bounds |= alias.at[target_d] + min_extent(0, alias.dims[d].bounds.extent());
             }
           }
-        } else if (!any_stride_defined(target_info->dims) && !alias.is_contiguous_copy) {
-          assert(info.dims.size() == alias.permutation.size());
-          // The target doesn't have any strides, we might have some strides we assumed we could propagate.
-          for (std::size_t d = 0; d < info.dims.size(); ++d) {
-            const int target_d = alias.permutation[d];
-            if (!info.dims[d].stride.defined() ||
-                is_variable(info.dims[d].stride, target_var, buffer_field::stride, target_d)) {
-              // This alias is asking for the stride of the target buffer.
-            } else if (info.dims[d].bounds.is_point()) {
-              // The alias dimension is extent 1, don't mess with strides.
-            } else if (target_d >= static_cast<int>(target_info->dims.size())) {
-              // This alias is a broadcast.
-              assert(prove_true(info.dims[d].stride == 0));
-            } else if (target_info->dims[target_d].stride.defined()) {
-              // The target has a stride, and the alias wants a specific stride, they need to match.
-              assert(prove_true(info.dims[d].stride == target_info->dims[target_d].stride));
-            } else {
-              target_info->dims[target_d].stride = info.dims[d].stride;
+        } else {
+          const std::size_t alloc_first_dim = alias.is_contiguous_copy ? alias.contiguous_dims : 0;
+          const std::size_t target_first_dim = alias.is_contiguous_copy ? alias.target_contiguous_dims : 0;
+          const bool target_batch_has_stride = any_stride_defined(span<dim_expr>(
+              target_info->dims.data() + target_first_dim, target_info->dims.size() - target_first_dim));
+          if (!target_batch_has_stride && alloc_first_dim < info.dims.size()) {
+            assert(info.dims.size() == alias.permutation.size());
+            // The target doesn't have any strides on the mapped dimensions; propagate strides we assumed we could.
+            for (std::size_t d = alloc_first_dim; d < info.dims.size(); ++d) {
+              const int target_d = alias.permutation[d];
+              if (!info.dims[d].stride.defined() ||
+                  is_variable(info.dims[d].stride, target_var, buffer_field::stride, target_d)) {
+                // This alias is asking for the stride of the target buffer.
+              } else if (info.dims[d].bounds.is_point()) {
+                // The alias dimension is extent 1, don't mess with strides.
+              } else if (target_d >= static_cast<int>(target_info->dims.size())) {
+                // This alias is a broadcast.
+                assert(prove_true(info.dims[d].stride == 0));
+              } else if (target_info->dims[target_d].stride.defined()) {
+                // The target has a stride, and the alias wants a specific stride, they need to match.
+                assert(prove_true(info.dims[d].stride == target_info->dims[target_d].stride));
+              } else {
+                target_info->dims[target_d].stride = info.dims[d].stride;
+              }
             }
           }
+        }
+        const int target_rank = static_cast<int>(target_info->dims.size());
+        if (alias.is_contiguous_copy) {
+          target_info->pinned_dims.set_prefix(alias.target_contiguous_dims);
+          if (alias.has_explicit_min_ranks) {
+            target_info->unfolded_dims.set_prefix(target_rank);
+          } else if (info.unfolded_dims.any()) {
+            target_info->unfolded_dims.set_prefix(alias.target_contiguous_dims);
+          }
+        }
+        if (info.pinned_dims.any()) {
+          target_info->pinned_dims.merge_mapped(info.pinned_dims, alias.permutation, target_rank);
+        }
+        if (info.unfolded_dims.any()) {
+          target_info->unfolded_dims.merge_mapped(info.unfolded_dims, alias.permutation, target_rank);
         }
 
         // Replace the allocation with a buffer using the dims (and maybe elem_size) the alias wants.
@@ -644,7 +792,16 @@ public:
         return;
       }
     }
-    if (!body.same_as(op->body)) {
+    bool dims_changed = false;
+    if (info.unfolded_dims.any()) {
+      for (std::size_t d = 0; d < info.dims.size(); ++d) {
+        if (info.unfolded_dims.test(static_cast<int>(d)) && !info.dims[d].fold_factor.defined()) {
+          info.dims[d].fold_factor = dim::unfolded;
+          dims_changed = true;
+        }
+      }
+    }
+    if (!body.same_as(op->body) || dims_changed) {
       if (!info.shared_alloc_syms.empty()) {
         // This allocation's bounds were expanded to accommodate aliases. Make a new expanded allocation, and make the
         // original allocation a crop of the expanded allocation.
@@ -695,22 +852,99 @@ public:
       std::optional<buffer_info>& output_info = buffers[out];
       if (output_info) output_info->producers++;
       if (input_info && output_info) {
+        const int in_rank = static_cast<int>(input_info->dims.size());
+        const int out_rank = static_cast<int>(output_info->dims.size());
+        int r_in = in_rank;
+        int r_out = out_rank;
+        const bool explicit_min_ranks = has_explicit_min_ranks(*op->attrs);
+        if (explicit_min_ranks) {
+          r_in = op->attrs->input_min_rank(0);
+          r_out = op->attrs->output_min_rank(0);
+          if (r_in < 0 || r_in > in_rank || r_out < 0 || r_out > out_rank || in_rank - r_in != out_rank - r_out) {
+            return;
+          }
+        }
+        const int num_batch = in_rank - r_in;
+        auto default_point_inner_strides = [&](std::vector<dim_expr>& dims, int count) {
+          if (!explicit_min_ranks) return;
+          for (int d = 0; d < count; ++d) {
+            if (dims[d].bounds.is_point() && !dims[d].stride.defined()) {
+              dims[d].stride = expr(0);
+            }
+          }
+        };
+
         alias_info fwd;
         fwd.target = out;
         fwd.copy = op;
-        fwd.dims = input_info->dims;
-        fwd.at = buffer_mins(out, output_info->dims.size());
         fwd.is_contiguous_copy = true;
-        fwd.assume_in_bounds = true;
+        fwd.has_explicit_min_ranks = explicit_min_ranks;
+        fwd.contiguous_dims = r_in;
+        fwd.target_contiguous_dims = r_out;
+        if (num_batch == 0) {
+          fwd.dims = input_info->dims;
+          fwd.at = buffer_mins(out, out_rank);
+          fwd.assume_in_bounds = true;
+        } else {
+          fwd.dims.resize(in_rank);
+          fwd.at.resize(out_rank);
+          fwd.permutation.assign(in_rank, transpose::new_dim);
+          for (int d = 0; d < r_in; ++d) {
+            fwd.dims[d] = input_info->dims[d];
+          }
+          for (int d = 0; d < r_out; ++d) {
+            fwd.at[d] = buffer_min(out, d);
+          }
+          for (int b = 0; b < num_batch; ++b) {
+            const int d_in = r_in + b;
+            const int d_out = r_out + b;
+            fwd.dims[d_in] = {
+                input_info->dims[d_in].bounds & buffer_bounds(out, d_out),
+                buffer_stride(out, d_out),
+                buffer_fold_factor(out, d_out),
+            };
+            fwd.at[d_out] = input_info->dims[d_in].bounds.min;
+            fwd.permutation[d_in] = d_out;
+          }
+          fwd.assume_in_bounds = false;
+        }
+        default_point_inner_strides(fwd.dims, r_in);
         input_info->aliases.push_back(std::move(fwd));
 
         alias_info back;
         back.target = in;
         back.copy = op;
-        back.dims = output_info->dims;
-        back.at = buffer_mins(in, input_info->dims.size());
         back.is_contiguous_copy = true;
+        back.has_explicit_min_ranks = explicit_min_ranks;
+        back.contiguous_dims = r_out;
+        back.target_contiguous_dims = r_in;
         back.assume_in_bounds = true;
+        if (num_batch == 0) {
+          back.dims = output_info->dims;
+          back.at = buffer_mins(in, in_rank);
+        } else {
+          back.dims.resize(out_rank);
+          back.at.resize(in_rank);
+          back.permutation.assign(out_rank, transpose::new_dim);
+          for (int d = 0; d < r_out; ++d) {
+            back.dims[d] = output_info->dims[d];
+          }
+          for (int d = 0; d < r_in; ++d) {
+            back.at[d] = buffer_min(in, d);
+          }
+          for (int b = 0; b < num_batch; ++b) {
+            const int d_in = r_in + b;
+            const int d_out = r_out + b;
+            back.dims[d_out] = {
+                buffer_bounds(out, d_out),
+                buffer_stride(in, d_in),
+                buffer_fold_factor(in, d_in),
+            };
+            back.at[d_in] = buffer_min(out, d_out);
+            back.permutation[d_out] = d_in;
+          }
+        }
+        default_point_inner_strides(back.dims, r_out);
         output_info->aliases.push_back(std::move(back));
       }
     }
@@ -930,6 +1164,14 @@ public:
                old_info->shared_alloc_syms.back() == info->shared_alloc_syms.back());
         old_info->shared_alloc_syms = std::move(info->shared_alloc_syms);
       }
+      if (var(i) != sym) {
+        old_info->pinned_dims.merge(info->pinned_dims);
+        old_info->unfolded_dims.merge(info->unfolded_dims);
+      } else {
+        const int old_rank = static_cast<int>(old_info->dims.size());
+        old_info->pinned_dims.merge_mapped(info->pinned_dims, dim_map, old_rank);
+        old_info->unfolded_dims.merge_mapped(info->unfolded_dims, dim_map, old_rank);
+      }
       for (alias_info& a : info->aliases) {
         if (a.target == sym) {
           a.target = src;
@@ -941,7 +1183,8 @@ public:
   }
 
   template <typename T>
-  void visit_buffer_mutator(const T* op, function_ref<void(alias_info&)> handler, span<int> dim_map) {
+  void visit_buffer_mutator(const T* op, function_ref<void(alias_info&)> handler, span<int> dim_map,
+      function_ref<bool(int)> touches_inner = [](int) { return true; }, bool is_crop = false) {
     // We need to know which alias candidates are added inside this mutator.
     symbol_map<buffer_info> old_buffers(buffers.size());
     std::swap(old_buffers, buffers);
@@ -951,11 +1194,25 @@ public:
         buffers[i] = buffer_info(
             old_buffers[i]->dims, old_buffers[i]->elem_size, old_buffers[i]->is_input, old_buffers[i]->is_output);
         buffers[i]->shared_alloc_syms = old_buffers[i]->shared_alloc_syms;
+        buffers[i]->pinned_dims = old_buffers[i]->pinned_dims;
+        buffers[i]->unfolded_dims = old_buffers[i]->unfolded_dims;
       }
     }
 
     auto set_info_sym = set_value_in_scope(buffers, op->sym, buffers[op->src]);
     stmt_mutator::visit(op);
+
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+      if (!buffers[i]) continue;
+      for (alias_info& a : buffers[i]->aliases) {
+        if (!a.is_contiguous_copy) continue;
+        if (a.target == op->sym && (touches_inner(a.target_contiguous_dims) || (is_crop && !a.assume_in_bounds))) {
+          a.disabled = true;
+        } else if (var(i) == op->sym && touches_inner(a.contiguous_dims)) {
+          a.disabled = true;
+        }
+      }
+    }
 
     scoped_trace trace("visit_buffer_mutator");
     merge_buffer_info(old_buffers, op->sym, op->src, handler, dim_map);
@@ -1008,8 +1265,14 @@ public:
     for (std::size_t i = 0; i < subs.size(); ++i) {
       subs[i].bounds = op->bounds[i] & buffer_bounds(op->src, i);
     }
+    auto touches_inner = [&](int r) {
+      for (int d = 0; d < r && d < static_cast<int>(op->bounds.size()); ++d) {
+        if (op->bounds[d].min.defined() || op->bounds[d].max.defined()) return true;
+      }
+      return false;
+    };
     crops.push_back({op->sym, op->src, subs});
-    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank));
+    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank), touches_inner, /*is_crop=*/true);
     crops.pop_back();
 
     substitute_bounds_into_allocs(op->sym, op->src, subs);
@@ -1020,8 +1283,9 @@ public:
 
     std::vector<dim_expr> subs(op->dim + 1);
     subs[op->dim].bounds = op->bounds & buffer_bounds(op->src, op->dim);
+    auto touches_inner = [&](int r) { return op->dim < r; };
     crops.push_back({op->sym, op->src, subs});
-    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank));
+    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank), touches_inner, /*is_crop=*/true);
     crops.pop_back();
 
     substitute_bounds_into_allocs(op->sym, op->src, subs);
@@ -1029,7 +1293,8 @@ public:
 
   void visit(const clone_buffer* op) override {
     std::size_t rank = buffers[op->src] ? buffers[op->src]->dims.size() : 0;
-    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank));
+    auto never_touches_inner = [](int) { return false; };
+    visit_buffer_mutator(op, [](alias_info&) {}, iota(rank), never_touches_inner);
   }
 
   void visit(const transpose* op) override {
@@ -1107,8 +1372,15 @@ public:
     }
     for (std::size_t ix = 0; ix < alloc_dims.size(); ++ix) {
       if (alloc_dims[ix].stride.defined() && !prove_true(alloc_dims[ix].stride == alias_dims[ix].stride)) return false;
-      if (alloc_dims[ix].fold_factor.defined() && !prove_true(alloc_dims[ix].fold_factor == alias_dims[ix].fold_factor))
-        return false;
+      const expr& alloc_fold = alloc_dims[ix].fold_factor;
+      const expr& alias_fold = alias_dims[ix].fold_factor;
+      if (alloc_fold.defined()) {
+        if (is_constant(alloc_fold, dim::unfolded)) {
+          if (alias_fold.defined() && !is_constant(alias_fold, dim::unfolded)) return false;
+        } else if (!alias_fold.defined() || !prove_true(alloc_fold == alias_fold)) {
+          return false;
+        }
+      }
     }
     return true;
   }
@@ -1144,12 +1416,31 @@ public:
       can_alias = false;
     }
 
+    const std::vector<dim_expr>& alloc_dims = buffers[op->sym]->dims;
+    auto propagate_unfolded = [&](var target) {
+      auto mark = [&](var sym) {
+        std::optional<buffer_info>& t_info = buffers[sym];
+        if (!t_info) return;
+        for (std::size_t ix = 0; ix < std::min(alloc_dims.size(), t_info->dims.size()); ++ix) {
+          if (is_constant(alloc_dims[ix].fold_factor, dim::unfolded)) {
+            t_info->dims[ix].fold_factor = dim::unfolded;
+          }
+        }
+      };
+      mark(target);
+      if (buffers[target] && buffers[target]->root != target) {
+        mark(buffers[target]->root);
+      }
+    };
+
     if (can_alias && back && back->defined() && buffers.lookup(*back) &&
-        fold_factors_strides_same(op->dims, buffers[*back]->dims)) {
+        fold_factors_strides_same(alloc_dims, buffers[*back]->dims)) {
+      propagate_unfolded(*back);
       inherit_aliases(backward, forward, op->sym, *back);
       set_result(crop_buffer::make(op->sym, *back, dims_bounds(op->dims), std::move(body)));
     } else if (can_alias && fwd && fwd->defined() && buffers.lookup(*fwd) &&
-               fold_factors_strides_same(op->dims, buffers[*fwd]->dims)) {
+               fold_factors_strides_same(alloc_dims, buffers[*fwd]->dims)) {
+      propagate_unfolded(*fwd);
       inherit_aliases(forward, backward, op->sym, *fwd);
       set_result(crop_buffer::make(op->sym, *fwd, dims_bounds(op->dims), std::move(body)));
     } else if (!body.same_as(op->body)) {
